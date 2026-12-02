@@ -1,22 +1,7 @@
-"""System entry point.
+"""Anti-drone turret: the real-time loop.
 
-Reads the camera in real time and shows the FPS on every frame. If
-calibration/calib.yaml exists, the 'u' key toggles distortion correction.
-The system starts LOCKED: the card detector feeds the sequence decoder until the
-right 4 cards are shown; then it is ARMED and the ball detector + multi-target
-tracker run (bounding box, id, trail, speed and, if calibrated, angles/depth).
-
-Usage:
-    python src/main.py
-    python src/main.py --camera 1
-
-Keys:
-    q / ESC  quit
-    s        save the current frame to data/snapshots/
-    u        toggle distortion correction
-    c        toggle the card overlay (frames, labels and features)
-    d        save the stages of the active detector (cards or balls) to data/debug/
-    r        reset the sequence / disarm (does not shorten a penalty)
+Keys: q quit, s snapshot, u undistort, c card overlay, d save stages, r reset,
+t turret, i detailed view, y YOLO, 1-9 YOLO class, m manual.
 """
 from __future__ import annotations
 
@@ -28,16 +13,19 @@ from pathlib import Path
 import cv2
 import yaml
 
-from calib_utils import _to_builtin
 from camera import ThreadedCamera
-from camera_model import CameraModel
+from calib import CameraModel, _to_builtin
 from ball_detector import BallDetector
-from card_detector import CardDetector, draw_detections
+from cards import CardDetector, CardTarget, draw_detections
 from decoder import ARMED, PENALTY, SequenceDecoder, select_label
-from fps import FPSCounter, draw_stats
-from hud import draw_decoder_panel, draw_tracks
+import hud
+from hud import (ButtonBar, FPSCounter, TargetPicker, ToggleButton, draw_decoder_panel, draw_stats,
+                 draw_tracks, draw_yolo_targets)
 from settings import DEFAULT_CONFIG, ROOT, load_config, project_path
 from tracking import MultiTracker
+from turret_view import TurretView
+from yolo_detector import YoloDetector
+from yolo_tracking import BoxTracker
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,29 +49,25 @@ def load_camera_model(cfg: dict, resolution) -> CameraModel | None:
     return model
 
 
-def save_card_stages(dbg: dict, frame, out, dets=()) -> Path:
-    """Save every detector stage as PNG (sequence of transformations for the report)
-    and the features of each detected card in features.yaml (to debug failed reads)."""
-    folder = ROOT / "data" / "debug" / f"cards_{time.strftime('%Y%m%d_%H%M%S')}"
-    folder.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(folder / "0_original.png"), frame)
-    for name, img in dbg.items():
-        cv2.imwrite(str(folder / f"{name}.png"), img)
-    cv2.imwrite(str(folder / "6_result.png"), out)
-    feats = [{"label": d.label, "corners": d.quad.round(1).tolist(), **d.features} for d in dets]
-    with open(folder / "features.yaml", "w", encoding="utf-8") as f:
-        yaml.safe_dump(_to_builtin(feats), f, sort_keys=False, allow_unicode=True)
-    return folder
+def save_png(path: Path, img) -> None:
+    """Write a PNG. cv2.imwrite cannot open a path with an accent in it on Windows (it uses a"""
+    ok, buf = cv2.imencode(".png", img)
+    if ok:
+        buf.tofile(str(path))
 
 
-def save_stages(prefix: str, dbg: dict, frame, out) -> Path:
-    """Save the intermediate images of a detector (sequence of transformations for the report)."""
+def save_stages(prefix: str, dbg: dict, frame, out, dets=()) -> Path:
+    """Every stage of the active detector as PNG, the sequence of transformations for the report."""
     folder = ROOT / "data" / "debug" / f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}"
     folder.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(folder / "0_original.png"), frame)
+    save_png(folder / "0_original.png", frame)
     for name, img in dbg.items():
-        cv2.imwrite(str(folder / f"{name}.png"), img)
-    cv2.imwrite(str(folder / "9_result.png"), out)
+        save_png(folder / f"{name}.png", img)
+    save_png(folder / "9_result.png", out)
+    if dets:
+        feats = [{"label": d.label, "corners": d.quad.round(1).tolist(), **d.features} for d in dets]
+        with open(folder / "features.yaml", "w", encoding="utf-8") as f:
+            yaml.safe_dump(_to_builtin(feats), f, sort_keys=False, allow_unicode=True)
     return folder
 
 
@@ -112,19 +96,41 @@ def main() -> None:
     window = disp_cfg["window_name"]
     cv2.namedWindow(window, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)  # resizing keeps the aspect ratio
 
+    hud.set_hud_scale(disp_cfg.get("hud_scale", 1.0))   # before the buttons are created
     fps = FPSCounter()
     last_id = -1
     undistort = False
     detector = CardDetector.from_config(cfg)
     decoder = SequenceDecoder.from_config(cfg)
     balls = BallDetector.from_config(cfg, ROOT)
+    x_card = CardTarget.from_config(cfg)
     tracker = MultiTracker.from_config(cfg)
+    turret = TurretView.from_config(cfg) if cfg.get("turret", {}).get("enabled", False) else None
+    yolo = YoloDetector.from_config(cfg, ROOT)
+    boxes_held = BoxTracker.from_config(cfg)
+    last_gen = -1
+    # on-screen buttons, each one mirrors a hotkey
+    controls = [ToggleButton("YOLO", yolo.toggle, lambda: yolo.enabled, "y")]
+    if turret is not None:
+        controls.append(ToggleButton("MANUAL", lambda: setattr(turret, "manual", not turret.manual),
+                                     lambda: turret.manual, "m", enabled=lambda: turret.visible))
+    buttons = ButtonBar(controls)
+    picker = TargetPicker(cfg.get("yolo", {}).get("targets", {}))
+
+    def on_pointer(event, x, y):
+        if yolo.enabled and picker.press(event, x, y):
+            return                                   # a click on the list never shoots
+        if turret is not None:
+            turret.on_pointer(event, x, y)
+
+    buttons.on_pointer = on_pointer
+    buttons.attach(window)
     tcfg = cfg.get("tracker", {})
     friends = tuple(tcfg.get("friend_colors", []))
-    diameters = {name: (c.get("diameter_m") if isinstance(c, dict) else None) or tcfg.get("ball_diameter_m")
-                 for name, c in tcfg.get("colors", {}).items()}
     show_cards, save_debug = True, False
+    detailed = bool(disp_cfg.get("detailed", False))  # False = simple game view
     t_start = time.perf_counter()
+    mode = None
 
     with ThreadedCamera(index, cam_cfg["width"], cam_cfg["height"], cam_cfg["fps"],
                         cam_cfg.get("autofocus"), cam_cfg.get("exposure")) as cam:
@@ -134,16 +140,19 @@ def main() -> None:
 
         last_frame = None
         while True:
-            # Single place where keys are read. waitKey(1) also refreshes the window.
-            # (Before, keys pressed while waiting for a new camera frame were discarded.)
+            # the only place where keys are read
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("s") and last_frame is not None:
                 snapshot_dir.mkdir(parents=True, exist_ok=True)
                 name = snapshot_dir / f"snap_{time.strftime('%Y%m%d_%H%M%S')}_{last_id}.png"
-                cv2.imwrite(str(name), last_frame)  # saved without overlay
+                save_png(name, last_frame)  # saved without overlay
                 print(f"Saved {name}")
+            elif key == ord("i"):
+                detailed = not detailed
+                if turret is not None:
+                    turret.detailed = detailed
             elif key == ord("c"):
                 show_cards = not show_cards
             elif key == ord("d"):
@@ -153,14 +162,20 @@ def main() -> None:
                     print("Nothing runs during the penalty")
             elif key == ord("r"):
                 decoder.reset(time.perf_counter() - t_start)
+            elif key == ord("t") and turret is not None:
+                turret.visible = not turret.visible
             elif key == ord("u"):
                 if model is None:
                     print("No valid calibration to correct distortion")
                 else:
                     undistort = not undistort
+            elif buttons.handle_key(key):
+                pass
+            elif yolo.enabled and picker.handle_key(key):
+                pass  # 1-9: choose the YOLO target
 
             frame_id, frame = cam.read()
-            if frame_id == last_id:  # no new frame yet: do not reprocess the same one
+            if frame_id == last_id:
                 continue
             last_id = frame_id
 
@@ -172,46 +187,90 @@ def main() -> None:
             last_frame = frame
             now = t0 - t_start
             dets, dbg = [], ({} if save_debug else None)
-            # Only what the current mode needs runs: cards while locked, tracker when armed
             cards_on = decoder.state not in (ARMED, PENALTY)
             if cards_on:
                 dets = detector.detect(frame, dbg)
                 decoder.update(select_label([(d.label, d.area) for d in dets]), now)
             else:
                 decoder.update(None, now)  # lets the penalty expire
-            tracks = []
+            yolo_boxes = yolo.detect(frame)
+            if yolo.enabled:
+                if yolo.generation != last_gen:
+                    last_gen = yolo.generation
+                    boxes_held.step(yolo_boxes, now)
+                else:
+                    boxes_held.expire(now)
+            elif boxes_held.targets:
+                boxes_held.reset()
+            enemy_class = picker.targets.get(picker.selected) if yolo.enabled else None
+            tracks, yolo_tracks = [], []
             if decoder.state == ARMED:
                 t1 = time.perf_counter()
                 found = balls.detect(frame, dbg)
+                if yolo.enabled:
+                    found = [d for d in found if d.color in friends]   # YOLO targets skip the Kalman tracker
+                elif x_card is not None:
+                    found += x_card.detect(frame)
+                if mode != (yolo.enabled, picker.selected):
+                    mode = (yolo.enabled, picker.selected)
+                    tracker.reset()
+                    if turret is not None:
+                        turret.fc.reset_targets()
                 t2 = time.perf_counter()
                 tracker.step(found, now)
                 tracks = tracker.confirmed
+                if enemy_class is not None:
+                    yolo_tracks = boxes_held.of_class(enemy_class, picker.selected)
                 track_ms = (time.perf_counter() - t2) * 1000
                 detect_ms = (t2 - t1) * 1000
             elif tracker.tracks:
                 tracker.reset()  # disarmed: forget the targets
+            turret_ms = 0.0
+            if turret is not None:
+                t3 = time.perf_counter()
+                turret.fc.one_shot = yolo.enabled   # YOLO: a target hit once is down
+                turret.update(tracks + yolo_tracks, now, decoder.state == ARMED, (w, h), model, undistort, friends)
+                turret_ms = (time.perf_counter() - t3) * 1000
             proc_ms = (time.perf_counter() - t0) * 1000
 
             out = frame.copy()
-            lines = [f"FPS {fps.tick():.1f}  |  proc {proc_ms:.1f} ms"]
+            rate = fps.tick()
+            lines = [f"FPS {rate:.1f}  |  proc {proc_ms:.1f} ms" if detailed else f"FPS {rate:.0f}"]
             if cards_on:
-                t = detector.timings
-                lines.append(f"cards {t['frame_ms']:.1f} + {t['symbol_ms']:.1f} ms")
+                if detailed:
+                    t = detector.timings
+                    lines.append(f"cards {t['frame_ms']:.1f} + {t['symbol_ms']:.1f} ms")
                 if show_cards:
-                    draw_detections(out, dets, detector.roi(frame.shape))
+                    draw_detections(out, dets, detector.roi(frame.shape), show_features=detailed)
             if decoder.state == ARMED:
-                lines.append(f"balls {detect_ms:.1f} ms  |  tracker {track_ms:.1f} ms  |  targets {len(tracks)}")
-                draw_tracks(out, tracks, friends, model, undistort, diameters)
+                if detailed:
+                    lines.append(f"balls {detect_ms:.1f} ms  |  tracker {track_ms:.1f} ms  |  targets {len(tracks)}")
+                draw_tracks(out, tracks, friends, model, undistort, detailed=detailed)
+            if yolo.enabled:
+                draw_yolo_targets(out, boxes_held.targets, enemy_class,
+                                  turret.fc.downed if turret is not None else ())
+                if detailed:
+                    lines.append(yolo.summary())
+                elif picker.selected is None:
+                    lines.append("choose a target: keys 1-9")
+            if turret is not None:
+                t4 = time.perf_counter()
+                turret.draw(out, tracks + yolo_tracks)
+                if detailed:
+                    lines.append(f"turret {turret_ms:.1f} + {(time.perf_counter() - t4) * 1000:.1f} ms")
             if undistort:
                 lines.append("UNDISTORTED")
-            draw_stats(out, lines)
-            draw_decoder_panel(out, decoder, now)
+            draw_stats(out, lines, corner="top-left")  # bottom-left is the turret panel
+            draw_decoder_panel(out, decoder, now, compact=not detailed)
+            if yolo.enabled:
+                picker.draw(out, yolo_boxes)
+            buttons.draw(out)
             cv2.imshow(window, out)
             if save_debug:
                 if decoder.state == ARMED:
                     print(f"Stages saved to {save_stages('balls', dbg, frame, out)}")
                 elif cards_on:
-                    print(f"Stages saved to {save_card_stages(dbg, frame, out, dets)}")
+                    print(f"Stages saved to {save_stages('cards', dbg, frame, out, dets)}")
                 save_debug = False
 
     cv2.destroyAllWindows()

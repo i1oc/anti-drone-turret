@@ -1,35 +1,4 @@
-"""Sequence decoder: the security state machine that arms the system.
-
-Pure Python (no OpenCV): it receives one label per frame and the current time,
-so it can be tested with simulated sequences and ported to other languages.
-
-States
-    LOCKED    waiting for the first card
-    ENTERING  1..3 cards stored, waiting for the next one
-    VERIFY    4 cards stored: compared with the secret code (transient)
-    ARMED     correct code: the tracker and turret run
-    PENALTY   too many wrong codes: every card is ignored for a while
-
-Reading a card (debounce)
-    The detector output flickers (missed frames, a hand passing by), so a card
-    is only "read" when the same label fills at least agree_frac of the last
-    window_frames frames (default 6 of 10: a majority, so two symbols can never
-    both qualify, and up to 40 % of lost frames are tolerated). After a read, the
-    card must be REMOVED before the next read: holding a card counts once, and
-    showing the same symbol twice in a row requires taking it away and back.
-    Hysteresis: reading needs 6 of 10 frames, but removal needs the WHOLE window
-    empty (~0.33 s without a card). Otherwise, while a card is held, a burst of
-    missed detections would look like a removal and the card would be read twice.
-
-Security rules
-    * The code is only checked after all 4 cards: an early rejection would tell
-      an attacker which position is wrong (it would turn 7^4 guesses into 4*7).
-    * CANCEL clears the cards entered so far; 'r' (reset) does the same and
-      disarms when ARMED, but it never shortens a PENALTY.
-    * timeout_s without a new card clears the partial sequence.
-    * max_failures wrong codes in a row -> PENALTY, with escalating durations
-      (penalties_s, e.g. 10/20/40 s). A correct code resets the counters.
-"""
+"""Security state machine: 4 cards in the right order arm the system."""
 from __future__ import annotations
 
 from collections import Counter, deque
@@ -48,12 +17,7 @@ CODE_MAX_LEN = 4
 
 
 def select_label(cards: list[tuple[str, float]]) -> str | None:
-    """Label of the frame from the detected cards [(label, area), ...].
-
-    UNKNOWN cards are ignored. If two different known symbols are visible at the
-    same time the frame is ambiguous and nothing is read (cards must be shown
-    one by one).
-    """
+    """Label of the frame from the detected cards [(label, area), ...]."""
     known = {label for label, _ in cards if label != UNKNOWN}
     return known.pop() if len(known) == 1 else None
 
@@ -61,7 +25,7 @@ def select_label(cards: list[tuple[str, float]]) -> str | None:
 @dataclass
 class Event:
     t: float
-    name: str        # read, cancel, timeout, reset, wrong_code, armed, penalty, penalty_end, disarmed
+    name: str
     detail: str = ""
 
 
@@ -84,8 +48,8 @@ class SequenceDecoder:
         self.events: list[Event] = []
         self.state = LOCKED
         self.entered: list[str] = []
-        self.failures = 0          # wrong codes since the last penalty or success
-        self.penalty_level = 0     # how many penalties so far (escalates the duration)
+        self.failures = 0
+        self.penalty_level = 0
         self.awaiting_release = False
         self.last_read_t = 0.0
         self.penalty_until = 0.0
@@ -167,7 +131,6 @@ class SequenceDecoder:
             self.awaiting_release = False
             self.message = "Penalty over: show the first card"
 
-        # Partial sequence abandoned for too long
         if self.state == ENTERING and now - self.last_read_t > self.timeout_s:
             self._log(now, "timeout", f"{len(self.entered)} cards")
             self._clear()
@@ -183,7 +146,6 @@ class SequenceDecoder:
         if read is None:
             return self.state
 
-        # A card has been read
         self.awaiting_release = True
         self.last_read_t = now
         if read == CANCEL:

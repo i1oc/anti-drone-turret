@@ -1,22 +1,4 @@
-"""Capture of chessboard images for offline calibration.
-
-Shows the live camera, detects the board in every frame and saves the image
-(without overlay) when SPACE is pressed. A green coverage map shows which areas
-of the image already have a board: borders and corners must be covered too,
-since that is where distortion is most noticeable.
-
-Tips: 20-30 images; different distances; tilts of up to ~45° on both axes;
-board still when saving (no motion blur); same resolution as the system
-(config.yaml).
-
-Usage:
-    python calibration/capture.py [--camera 1]
-
-Keys:
-    SPACE    save image (only if the board is detected)
-    z        undo: delete the last image saved in this session
-    q / ESC  quit
-"""
+"""Capture chessboard images for the calibration (SPACE saves, z undoes, q quits)."""
 from __future__ import annotations
 
 import argparse
@@ -29,12 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
-from calib_utils import find_corners, pattern_size  # noqa: E402
+from calib import find_corners, pattern_size  # noqa: E402
 from camera import ThreadedCamera  # noqa: E402
-from fps import FPSCounter, draw_stats  # noqa: E402
+from hud import FPSCounter, draw_stats  # noqa: E402
 from settings import load_config, project_path  # noqa: E402
 
-MIN_SHIFT_PX = 10.0  # an image almost identical to one already saved adds no information
+MIN_SHIFT_PX = 10.0
 
 
 def outer_quad(corners: np.ndarray, pattern: tuple[int, int]) -> np.ndarray:
@@ -71,7 +53,6 @@ def main() -> None:
             print(f"WARNING: the camera gives {w}x{h} and the config asks for "
                   f"{cam_cfg['width']}x{cam_cfg['height']}. Calibrate at the working resolution.")
 
-        # Accumulated coverage (includes any images already in the folder)
         coverage = np.zeros((h, w), np.float32)
         saved: list[np.ndarray] = []
         existing = sorted(out_dir.glob("*.png"))
@@ -92,7 +73,7 @@ def main() -> None:
         window = "Calibration capture"
         cv2.namedWindow(window, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)  # resizing keeps the aspect ratio
 
-        pending_key = 255  # key pressed while waiting for a new frame (applied to the next one)
+        pending_key = 255
         while True:
             frame_id, frame = cam.read()
             if frame_id == last_id:
@@ -152,7 +133,6 @@ def main() -> None:
                 pts = session_corners.pop()
                 f.unlink(missing_ok=True)
                 saved = [s for s in saved if s is not pts]
-                # Rebuild the coverage without the deleted image
                 coverage[:] = 0
                 for s in saved:
                     add_coverage(coverage, s, pattern)

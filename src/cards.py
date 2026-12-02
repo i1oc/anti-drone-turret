@@ -1,72 +1,36 @@
-"""Arming card detector (classical vision, no learning).
-
-Stage 1 - Locate the frame (in the camera frame):
-    gray -> Gaussian blur -> ADAPTIVE threshold (copes with uneven lighting)
-    -> findContours(RETR_TREE) -> candidates = contours that
-       * are approximated by 4 vertices (approxPolyDP, Douglas-Peucker) and are convex,
-       * have a child contour (the white hole of the frame),
-       * with a hole_area / frame_area ratio close to the design value (0.52).
-    This last filter rejects almost any other quadrilateral in the scene.
-
-Stage 2 - Rectify:
-    homography from the 4 corners to a 200x200 square (warpPerspective).
-    It checks that the rectified frame is dark and the hole is bright.
-
-Stage 3 - Classify the symbol (on the rectified card):
-    crop the hole -> OTSU threshold (the histogram is now bimodal: ink and
-    paper) -> morphological cleanup -> contours with hierarchy (RETR_CCOMP) ->
-    rotation-invariant features:
-       pieces      number of black components
-       holes       number of holes inside the pieces
-       fill        area / area of the minimum enclosing circle (circle 1.00,
-                   pentagon 0.76, diamond 0.64, triangle 0.41)
-       solidity    area / convex hull area (X cross ~0.5, the rest ~1)
-       vertices    number of "real" sides of approxPolyDP on the convex hull
-                   (sides < 30 % of the longest are ignored: corners rounded by blur)
-       elongation  long side / short side of the minimum rectangle of each piece
-       tilt        angle of that rectangle relative to the frame, between 0° and 45°:
-                   the diamond is at ~45° (vertices towards the frame sides); a block
-                   of bars merged by blur, at ~0°
-    -> rules -> symbol or UNKNOWN.
-    Polygons are classified FIRST by number of vertices (a very stable feature)
-    and fill only confirms with wide ranges: with blur the corners get rounded
-    and fill goes up (the diamond goes from 0.67 to ~0.79).
-
-The reference feature values come from the design geometry (card_symbols.py),
-not from training: that is why the rules are explainable.
-"""
+"""Arming card detector: find the black frame, rectify it, classify the symbol."""
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 import cv2
 import numpy as np
 
+from tracking import Detection
+
 from card_symbols import (BARS, BULLSEYE, CANCEL, CIRCLE, DIAMOND, DOTS, FRAME_THICKNESS,
                           INNER_AREA_RATIO, PENTAGON, TRIANGLE, UNKNOWN)
 
-# Reference features (ideal geometry): fill circle 0.98 | pentagon 0.77 | diamond 0.67 |
-# triangle 0.43. Blur raises them by up to ~0.08. Confirmation ranges by number of vertices:
 FILL_RANGES = {3: (0.30, 0.66), 4: (0.52, 0.86), 5: (0.64, 0.92)}
 POLYGONS = {3: TRIANGLE, 4: DIAMOND, 5: PENTAGON}
-FILL_CIRCLE_MIN = 0.89      # circle: fill >= 0.92 always; the pentagon never exceeds 0.85
-DIAMOND_TILT_MIN = 25.0     # the diamond is rotated ~45° relative to the frame (an aligned square, ~0°)
-SIDE_MIN_FRAC = 0.30        # sides shorter than this (x longest side) do not count as a vertex
-REGULARITY_MIN = 0.60       # shortest / longest side of a regular polygon (diamond >= 0.83, pentagon >= 0.67;
-                            # a triangle with a rounded tip that looks 4-sided gives ~0.45)
+FILL_CIRCLE_MIN = 0.89
+DIAMOND_TILT_MIN = 25.0
+SIDE_MIN_FRAC = 0.30
+REGULARITY_MIN = 0.60
 SOLIDITY_CONVEX_MIN = 0.85  # convex shapes: solidity ~1; X cross ~0.5
 SOLIDITY_CROSS_MAX = 0.70
 BAR_ELONGATION_MIN = 3.0    # bars: ~6.9 ; dots: ~1
 DOT_ELONGATION_MAX = 1.6
-MIN_PIECE_FRAC = 0.004      # pieces smaller than this fraction of the hole are noise
-MAX_SIDE_RATIO = 2.5        # longest / shortest side of the quadrilateral (a card tilted 60° gives 2)
+MIN_PIECE_FRAC = 0.004
+MAX_SIDE_RATIO = 2.5
 
 
 @dataclass
 class CardDetection:
     label: str
-    quad: np.ndarray                 # (4, 2) frame corners in the image, clockwise
+    quad: np.ndarray
     features: dict = field(default_factory=dict)
     rectified: np.ndarray | None = None
 
@@ -117,7 +81,6 @@ class CardDetector:
         """Candidate frame quadrilaterals (full-image coordinates)."""
         x0, y0, x1, y1 = self.roi(gray.shape)
         sub = cv2.GaussianBlur(gray[y0:y1, x0:x1], (5, 5), 0)
-        # THRESH_BINARY_INV: dark areas (frame, symbol) become white = foreground
         binary = cv2.adaptiveThreshold(sub, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV,
                                        self.block_size, self.threshold_c)
         contours, hierarchy = cv2.findContours(binary, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
@@ -137,7 +100,6 @@ class CardDetector:
                 sides = np.linalg.norm(approx.reshape(4, 2) - np.roll(approx.reshape(4, 2), 1, axis=0), axis=1)
                 if sides.max() > MAX_SIDE_RATIO * sides.min():  # too elongated to be a card
                     continue
-                # Hole = the child with the largest area
                 hole, j = 0.0, child
                 while j >= 0:
                     hole = max(hole, cv2.contourArea(contours[j]))
@@ -165,14 +127,9 @@ class CardDetector:
         return cv2.warpPerspective(gray, H, (R, R), flags=cv2.INTER_LINEAR)
 
     def frame_check(self, rect: np.ndarray) -> dict:
-        """Check that the rectified image really is a black frame with a bright hole.
-
-        Avoids mistaking the frame for the paper edge or the inner hole, which
-        are also quadrilaterals: in those cases the "frame" band is not
-        uniformly dark.
-        """
+        """Check that the rectified image really is a black frame with a bright hole."""
         R, t = self.R, int(FRAME_THICKNESS * self.R)
-        k = max(2, t // 4)  # skip the frame edges (blur, corner error)
+        k = max(2, t // 4)
         band = np.zeros((R, R), bool)
         band[k:t - k, k:R - k] = True          # top side
         band[R - t + k:R - k, k:R - k] = True  # bottom
@@ -182,7 +139,7 @@ class CardDetector:
         thr, _ = cv2.threshold(rect, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
         return {
             "frame_dark": float(np.mean(rect[band] < thr)),   # ~1 on a real frame
-            "hole_bright": float(np.mean(inner > thr)),       # the circle, the largest symbol, leaves ~0.55
+            "hole_bright": float(np.mean(inner > thr)),
             "contrast": float(np.percentile(inner, 90) - np.median(rect[band])),
         }
 
@@ -196,7 +153,6 @@ class CardDetector:
         R = self.R
         pad = int((FRAME_THICKNESS + 0.03) * R)       # leave out the frame and its edge
         inner = cv2.GaussianBlur(rect[pad:R - pad, pad:R - pad], (3, 3), 0)
-        # If the hole is uniform (no symbol), Otsu would split noise: return empty
         if float(np.percentile(inner, 95) - np.percentile(inner, 5)) < 40:
             return np.zeros_like(inner)
         _, mask = cv2.threshold(inner, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
@@ -218,8 +174,8 @@ class CardDetector:
                     continue               # holes: counted with their piece
                 x, y, w, hh = cv2.boundingRect(c)
                 if x <= 1 or y <= 1 or x + w >= W - 1 or y + hh >= H - 1:
-                    border += 1            # touches the hole edge: leftover frame or another object,
-                    continue               # the design always leaves a margin around the symbol
+                    border += 1
+                    continue
                 pieces.append(c)           # outer contour = piece
                 j = h[2]                   # its children are its holes
                 while j >= 0:
@@ -247,7 +203,7 @@ class CardDetector:
         real = sides[sides >= SIDE_MIN_FRAC * sides.max()]
         f["vertices"] = int(len(real))
         f["regularity"] = round(float(real.min() / real.max()), 3)  # equal sides -> 1
-        if len(pieces) == 2:  # for the bullseye: is one piece inside the other?
+        if len(pieces) == 2:
             (c1, c2) = sorted(pieces, key=cv2.contourArea, reverse=True)
             m = cv2.moments(c2)
             p = (m["m10"] / max(m["m00"], 1e-6), m["m01"] / max(m["m00"], 1e-6))
@@ -284,11 +240,7 @@ class CardDetector:
 
     # ------------------------------------------------------------------ all together
     def detect(self, frame: np.ndarray, debug: dict | None = None) -> list[CardDetection]:
-        """Detect and classify every card in the frame (BGR or grayscale).
-
-        If a dict is passed as debug, it is filled with the intermediate images
-        (for the "sequence of transformations" figure in the report).
-        """
+        """Detect and classify every card in the frame (BGR or grayscale)."""
         t0 = time.perf_counter()
         gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         quads = self.find_quads(gray, debug)
@@ -297,11 +249,11 @@ class CardDetector:
         for q in quads:
             rect = self.rectify(gray, q)
             fc = self.frame_check(rect)
-            if not self.is_frame(fc):  # paper edge, inner hole or some other quadrilateral
+            if not self.is_frame(fc):
                 continue
             mask = self.symbol_mask(rect)
             f = self.symbol_features(mask)
-            if f["pieces"] == 0:  # empty frame (e.g. a picture on the wall): not a card
+            if f["pieces"] == 0:
                 continue
             f.update({k: round(v, 2) for k, v in fc.items()})
             det = CardDetection(self.classify(f), q, f, rect)
@@ -309,7 +261,6 @@ class CardDetector:
             if debug is not None and "4_rectified" not in debug:
                 debug["4_rectified"] = rect
                 debug["5_symbol"] = mask
-        # Nested or duplicated cards (same frame detected twice): keep the largest
         out.sort(key=lambda d: d.area, reverse=True)
         kept: list[CardDetection] = []
         for d in out:
@@ -342,3 +293,30 @@ def draw_detections(img: np.ndarray, dets: list[CardDetection], roi=None, show_f
             txt = features_text(d.features)
             cv2.putText(img, txt, (int(x), yb), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
             cv2.putText(img, txt, (int(x), yb), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+# -------------------------------------------------------------------- the X card as a target
+
+
+class CardTarget:
+    def __init__(self, detector: CardDetector, symbol: str = CANCEL, name: str = "x_card"):
+        self.detector, self.symbol, self.name = detector, symbol, name
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> Optional["CardTarget"]:
+        t = cfg.get("tracker", {}).get("card_target")
+        if not t:
+            return None
+        c = cfg.get("cards", {})
+        detector = CardDetector(1.0, t.get("min_area_frac", 0.002), c.get("block_size", 31),
+                                c.get("threshold_c", 10), c.get("rectified_px", 200))
+        return cls(detector, t.get("symbol", CANCEL))
+
+    def detect(self, frame: np.ndarray) -> list[Detection]:
+        out = []
+        for d in self.detector.detect(frame):
+            if d.label == self.symbol:
+                x, y = d.quad.mean(axis=0)
+                half_side = 0.5 * float(np.sqrt(cv2.contourArea(d.quad.astype(np.float32))))
+                out.append(Detection(float(x), float(y), half_side, self.name))
+        return out

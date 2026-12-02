@@ -1,37 +1,15 @@
-"""Design of the arming cards: thick black frame + inner symbol.
-
-This module is the ONLY definition of the design. It is used by:
-  * cards/make_cards.py, to generate the printable PDF;
-  * src/card_detector.py, which knows the frame proportions;
-  * the tests, which render synthetic cards.
-
-All measurements are in FRAME units (outer side of the frame = 1).
-The detector "straightens" the frame into a 200x200 px square, so in the
-rectified image 0.14 corresponds to 28 px.
-
-Design criteria (they count towards the grade):
-  * thick black frame: a quadrilateral with a white hole inside, which is rare
-    in the scene, and its 4 corners give the homography to correct perspective;
-  * white outer margin: to hold the card without covering the frame and so
-    that the frame contrasts with any background;
-  * rotation-invariant symbols: they are told apart by number of pieces, number
-    of holes, fill relative to the enclosing circle, convexity and number of
-    vertices, so in-plane rotation of the card does not matter;
-  * every symbol differs from the others in at least one feature by a wide margin.
-"""
+"""Design of the arming cards (black frame + symbol), shared by the detector."""
 from __future__ import annotations
 
 import cv2
 import numpy as np
 
-FRAME_THICKNESS = 0.14   # thickness of the black frame (fraction of the frame side)
-OUTER_MARGIN = 0.10      # outer white margin (fraction of the frame side)
-SYMBOL_RADIUS = 0.27     # maximum symbol radius; the white hole has half-side 0.36
+FRAME_THICKNESS = 0.14
+OUTER_MARGIN = 0.10
+SYMBOL_RADIUS = 0.27
 
-# Ratio hole area / outer frame area (detector filter)
 INNER_AREA_RATIO = (1 - 2 * FRAME_THICKNESS) ** 2  # = 0.5184
 
-# Class names (order does not matter; the arming code lives in config.yaml)
 CIRCLE = "CIRCLE"
 BULLSEYE = "BULLSEYE"
 TRIANGLE = "TRIANGLE"
@@ -51,15 +29,11 @@ def _regular_polygon(n: int, radius: float, rot_deg: float) -> np.ndarray:
 
 
 def _shapes(symbol: str) -> list[tuple]:
-    """Symbol primitives: ("circle", cx, cy, r, color) or ("poly", pts, color).
-
-    color 0 = black (ink), 255 = white (to cut holes).
-    """
+    """Symbol primitives: ("circle", cx, cy, r, color) or ("poly", pts, color)."""
     r = SYMBOL_RADIUS
     if symbol == CIRCLE:
         return [("circle", 0.5, 0.5, 0.25, 0)]
-    if symbol == BULLSEYE:  # ring with a dot in the centre: 2 pieces, 1 hole
-        # 0.11 ring-dot gap so they do not merge when blurred
+    if symbol == BULLSEYE:
         return [("circle", 0.5, 0.5, r, 0), ("circle", 0.5, 0.5, 0.19, 255), ("circle", 0.5, 0.5, 0.08, 0)]
     if symbol == TRIANGLE:
         return [("poly", _regular_polygon(3, 0.29, -90), 0)]
@@ -68,7 +42,7 @@ def _shapes(symbol: str) -> list[tuple]:
     if symbol == PENTAGON:
         return [("poly", _regular_polygon(5, 0.28, -90), 0)]
     if symbol == BARS:  # 3 vertical bars: 3 elongated pieces
-        w, h = 0.07, 0.48   # 0.10 gap between bars so they do not merge when blurred
+        w, h = 0.07, 0.48
         out = []
         for cx in (0.5 - 0.17, 0.5, 0.5 + 0.17):
             out.append(("poly", np.array([[cx - w / 2, 0.5 - h / 2], [cx + w / 2, 0.5 - h / 2],
@@ -78,7 +52,7 @@ def _shapes(symbol: str) -> list[tuple]:
         d = 0.14
         return [("circle", 0.5 + sx * d, 0.5 + sy * d, 0.075, 0) for sx in (-1, 1) for sy in (-1, 1)]
     if symbol == CANCEL:  # X cross: one very concave piece
-        L, t = 0.30, 0.055   # half-length and half-thickness of each arm
+        L, t = 0.30, 0.055
         out = []
         for ang in (45, -45):
             c, s = np.cos(np.deg2rad(ang)), np.sin(np.deg2rad(ang))
@@ -90,15 +64,10 @@ def _shapes(symbol: str) -> list[tuple]:
 
 
 def render_card(symbol: str | None, size_px: int = 400, margin: bool = True) -> np.ndarray:
-    """Grayscale (uint8) image of the card. symbol=None draws only the frame.
-
-    margin=True includes the outer white margin (full card, as printed);
-    margin=False returns only the frame (what the detector sees after
-    rectification).
-    """
+    """Grayscale (uint8) image of the card. symbol=None draws only the frame."""
     m = OUTER_MARGIN if margin else 0.0
     total = 1 + 2 * m
-    ss = 4  # supersampling for smooth edges (antialiasing)
+    ss = 4
     S = size_px * ss
     scale = S / total
     img = np.full((S, S), 255, np.uint8)

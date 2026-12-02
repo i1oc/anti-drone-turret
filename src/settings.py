@@ -1,4 +1,4 @@
-"""Project paths and loading of config/config.yaml (shared by main and the scripts)."""
+"""Project paths and config loading."""
 from __future__ import annotations
 
 from pathlib import Path

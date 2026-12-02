@@ -1,77 +1,119 @@
-# System configuration. Change parameters here, not in the code.
+# All the parameters of the system.
 camera:
-  index: 0          # 0 = built-in camera; try 1, 2... for a USB webcam
-  width: 640        # processing resolution (the same used for calibration)
+  index: 0          # 0 = built-in camera
+  width: 640        # processing resolution
   height: 480
   fps: 30
-  mirror: false     # DO NOT enable: mirroring breaks the calibration geometry
-  autofocus: false  # autofocus changes the focal length and invalidates the calibration
-  exposure: null    # null = automatic. A fixed value (DirectShow: log2 seconds, e.g. -6 = 1/64 s) stops
-                    # the camera from burning bright balls against a dark background and keeps colours stable
+  mirror: false     # DO NOT enable
+  autofocus: false
+  exposure: null    # null = automatic
 
 display:
   window_name: "Anti-drone turret"
   snapshot_dir: "data/snapshots"
+  hud_scale: 0.75     # size of panels, texts and buttons
+  detailed: false     # 'i' toggles it
 
 calibration:
-  # Chessboard: number of SQUARES (not corners). Inner corners = squares - 1
   squares_x: 11       # horizontal squares -> 10 inner corners
   squares_y: 8        # vertical squares   -> 7 inner corners
   square_mm: 20.0     # square side measured on the printout
   images_dir: "calibration/images"
   output: "calibration/calib.yaml"
   figures_dir: "docs/figures/calibration"
-  val_fraction: 0.2   # fraction of images held out for the validation RMS
+  val_fraction: 0.2
   seed: 0             # seed of the training/validation split
-  alpha: 0.0          # getOptimalNewCameraMatrix: 0 = no black borders, 1 = keep all pixels
+  alpha: 0.0          # getOptimalNewCameraMatrix
 
 cards:
   card_mm: 90.0         # side of the printed card, white margin included
-  roi_fraction: 0.8     # cards are only searched in the central rectangle (fraction of width and height)
-  min_area_frac: 0.004  # minimum frame area relative to the ROI (rejects distant cards/noise)
-  block_size: 31        # adaptive threshold window (odd, larger than the frame thickness in px)
-  threshold_c: 10       # constant subtracted from the local mean in the adaptive threshold
+  roi_fraction: 0.8     # cards are only searched in the central rectangle
+  min_area_frac: 0.004  # minimum frame area relative to the ROI
+  block_size: 31        # adaptive threshold window
+  threshold_c: 10
   rectified_px: 200     # side of the rectified card
 
 decoder:
-  code: [TRIANGLE, CIRCLE, DOTS, DIAMOND]  # secret sequence (1-4 symbols, CANCEL not allowed)
-  window_frames: 10     # a card is read when it fills agree_frac of the last window_frames frames
-  agree_frac: 0.6       # (6 of 10 frames at 30 FPS: tolerates up to 40 % of missed detections)
-  timeout_s: 8.0        # a partial sequence is cleared after this long without a new card
+  code: [TRIANGLE, CIRCLE, DOTS, DIAMOND]  # secret sequence
+  window_frames: 10
+  agree_frac: 0.6       # 6 of the last 10 frames
+  timeout_s: 8.0
   max_failures: 3       # wrong codes in a row before a penalty
-  penalties_s: [10, 20, 40]  # escalating penalty durations (the last one repeats)
+  penalties_s: [10, 20, 40]  # escalating penalty durations
 
 tracker:
-  # Colour detection (HSV in OpenCV units: H 0-180, S and V 0-255)
-  colors:               # defaults; tools/pick_colors.py writes tuned ranges to colors_file
-    # Values measured on the real balls (H 0-180): tennis felt H 29-32, S 120-190; its lit top is
-    # overexposed (V 255) and pale (S 47-89). Basketball H 17-23, S 170-250. Black cloth H 18-23, S 60-85, V ~75.
+  colors:               # defaults
     tennis:             # fluorescent yellow-green tennis ball
-      ranges: [[[25, 40, 100], [40, 255, 255]]]   # low S to keep the pale overexposed top of the ball
+      ranges: [[[25, 40, 100], [40, 255, 255]]]
       close_px: 15        # bridges the white seam that crosses the ball
       use_hull: true      # the seam leaves notches on the edge
-      diameter_m: 0.067   # standard tennis ball size
-    basketball:         # mini orange basketball; high S separates it from skin and from the tennis ball
-      ranges: [[[4, 150, 90], [25, 255, 255]]]
-      close_px: 9         # fills the black seams that cross the ball
-      group_px: 25        # close to the camera a wide seam splits the ball in two: group the halves
-      use_hull: true      # seams reaching the edge leave notches: shape measured on the convex hull
-      diameter_m: 0.067   # same size as a tennis ball
-  colors_file: "config/colors.yaml"   # tuned ranges (override the ones above) if the file exists
-  friend_colors: [tennis] # IFF: these targets are never engaged (basketball = hostile drone)
-  min_area: 80          # px^2; smaller blobs are noise
-  min_circularity: 0.82 # 4*pi*A/P^2: ball ~0.92, ball blurred by motion ~0.87, square 0.80
-  min_fill: 0.65        # area / enclosing circle area: ball ~0.94, blurred ball ~0.69, square 0.66
+  colors_file: "config/colors.yaml"   # tuned ranges
+  friend_colors: []
+  min_area: 80          # px^2
+  min_circularity: 0.82 # 4*pi*A/P^2
+  min_fill: 0.65        # area / enclosing circle area
   blur: 5
-  motion_min_frac: 0.15 # fraction of a motion_confirm blob that must be moving (MOG2)
-  ball_diameter_m: 0.07 # default real diameter for Z = f*D/d (per colour: diameter_m; measure your balls)
-  # Kalman filter and track management
-  model: cv             # cv = constant velocity, ca = constant acceleration
-  process_noise: 3000.0 # std of the unmodelled acceleration (px/s^2) for cv, of the jerk (px/s^3) for ca
-                        # (a pendulum swing of ~170 px and 1.6 s period reaches ~2800 px/s^2)
-  meas_noise_px: 2.0    # std of the measured centre (px)
-  gate: 5.991           # chi-square 95 % for 2 dof: max squared Mahalanobis distance to associate
-  relaxed_gate_factor: 4.0  # second chance for established tracks (pendulum accelerations)
-  confirm_hits: 3       # hits to confirm a new track (and give it a visible id)
-  max_misses: 10        # frames a confirmed track survives without detections (coasting)
+  motion_min_frac: 0.15
+  model: cv
+  process_noise: 3000.0 # std of the unmodelled acceleration
+  meas_noise_px: 5.0    # std of the measured centre
+  gate: 5.991           # chi-square 95 % for 2 dof
+  relaxed_gate_factor: 4.0  # second chance for established tracks
+  confirm_hits: 5       # hits to confirm a new track
+  max_misses: 30
   tentative_max_misses: 2
+  established_hits: 15
+  short_max_misses: 5
+
+turret:
+  enabled: true
+  pivot: [0.5, 1.02]      # where the pivot appears
+  distance_m: 0.45        # how far in front of the camera the turret sits
+  barrel_len_m: 0.30
+  barrel_radius_m: 0.035
+  base_radius_m: 0.11
+  rear_len_m: 0.10
+  mount_height_m: 0.08    # height of the pivot over the base ring
+  model: "assets/models/weapon-turret.obj"          # the gun that aims
+  model_base: "assets/models/tower-round-base.obj"  # fixed mount under it ("" = none)
+  model_scale: 0.35       # metres per model unit
+  model_drop: 0.305       # height of the barrel axis in model units
+  max_rate_deg_s: [90, 60]
+  slew_gain: 8.0
+  az_limits_deg: [-50, 50]   # mechanical travel
+  el_limits_deg: [-25, 35]
+  tolerance_deg: 1.5      # aligned
+  range_m: 3.0            # every target is assumed at this distance
+  jet_mps: 20.0           # speed of the beam
+  auto_fire: true         # automatic mode
+  auto_cooldown_s: 0.4    # minimum time between automatic shots
+  jet_arc_m: 0.0          # rise at mid flight
+  fire_cooldown_s: 0.2    # minimum time between two manual shots
+  max_lead_s: 0.4         # cap on the lead time
+  hysteresis: 1.25
+  speed_weight: 0.0       # threat = radius + speed_weight * speed
+  scan: true              # idle sweep while there is nothing to engage
+  scan_az_deg: 25.0
+  scan_rate_frac: 0.35    # sweep speed as a fraction of max_rate_deg_s
+
+yolo:
+  enabled: false          # state at start-up
+  model: "models/yolov8n.onnx"   # relative paths resolve from the repo root
+  input_size: 640         # network input
+  conf: 0.35              # minimum confidence
+  iou: 0.45               # NMS overlap threshold
+  hold_s: 0.5             # a box the network misses keeps showing
+  match_iou: 0.2
+  confirm_hits: 2         # inferences in a row before an object can be shot
+  classes: []             # [] = every class
+  targets:                # list shown while YOLO is on
+    horse: horse
+    train: train
+    bus: bus
+    dog: dog
+    cat: cat
+    sheep: sheep
+    bird: bird
+    human: person
+    motorbike: motorcycle
+  max_det: 50

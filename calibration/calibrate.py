@@ -1,18 +1,4 @@
-"""Offline camera calibration from the chessboard images (Zhang's method).
-
-Steps:
-  1. findChessboardCorners + cornerSubPix on every image.
-  2. Reproducible training / validation split (config: val_fraction, seed).
-  3. calibrateCamera with two distortion models: 5 coefficients (k1, k2, p1, p2, k3)
-     and 4 coefficients (k3 = 0). The calibration RMS always drops when parameters
-     are added; the VALIDATION RMS detects overfitting. The simplest model is
-     chosen unless the more complex one improves validation by at least 2 %.
-  4. Saves calibration/calib.yaml and the report figures to docs/figures/calibration/.
-
-Usage:
-    python calibration/calibrate.py
-    python calibration/calibrate.py --images other/folder --no-curve
-"""
+"""Offline calibration: chessboard corners -> calibrateCamera -> calib.yaml (+ report figures)."""
 from __future__ import annotations
 
 import argparse
@@ -28,20 +14,19 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
-from calib_utils import (board_points, calibrate, find_corners, pattern_size,  # noqa: E402
+from calib import (board_points, calibrate, find_corners, pattern_size,  # noqa: E402
                          reprojection_residuals, rms_of, save_calibration, split_train_val,
                          validation_residuals)
-from camera_model import CameraModel  # noqa: E402
+from calib import CameraModel  # noqa: E402
 from settings import load_config, project_path  # noqa: E402
 
 MODELS = [  # from simplest to most complex
     ("4 coeffs (k3 = 0)", cv2.CALIB_FIX_K3),
     ("5 coeffs (k1 k2 p1 p2 k3)", 0),
 ]
-MIN_GAIN = 0.02  # minimum relative improvement of the validation RMS to accept a more complex model
+MIN_GAIN = 0.02
 STD_NAMES = ["fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2", "k3"]
 
-# Categorical palette (colour-blind safe): training = blue, validation = orange
 C_TRAIN, C_VAL = "#2a78d6", "#eb6834"
 INK, MUTED, GRID = "#2b2b2b", "#6b6b6b", "#e4e4e4"
 
@@ -49,11 +34,7 @@ INK, MUTED, GRID = "#2b2b2b", "#6b6b6b", "#e4e4e4"
 # ----------------------------------------------------------------------------- analysis
 
 def error_vs_num_images(obj, img, size, flags, val_obj, val_img, n_values, repeats=10, seed=0):
-    """Calibration and validation RMS versus number of images (question A.3 of lab 2).
-
-    For each n, calibrate with n randomly chosen training images and always
-    validate on the same validation set.
-    """
+    """Calibration and validation RMS versus number of images (question A.3 of lab 2)."""
     rng = np.random.default_rng(seed)
     rows = []
     for n in n_values:
@@ -215,10 +196,8 @@ def fig_extrinsics(obj, rvecs, tvecs, val_rvecs, val_tvecs, out):
                      [(r, t, C_VAL) for r, t in zip(val_rvecs, val_tvecs)]:
         R, _ = cv2.Rodrigues(rv)
         p = quad @ R.T + np.ravel(tv)
-        # plot axes: X right, Z (depth) into the page, -Y up
         ax.plot(p[:, 0], p[:, 2], -p[:, 1], color=c, lw=1.2)
     s = 0.15 * np.max(np.abs(np.concatenate([np.ravel(t) for t in list(tvecs) + list(val_tvecs)])))
-    # Camera as a pyramid: apex at the optical centre, base at Z = s
     base = np.array([[-s, -.75 * s, s], [s, -.75 * s, s], [s, .75 * s, s], [-s, .75 * s, s], [-s, -.75 * s, s]])
     ax.plot(base[:, 0], base[:, 2], -base[:, 1], color=INK, lw=1)
     for b in base[:4]:
@@ -273,7 +252,7 @@ def main() -> None:
     if not paths:
         raise SystemExit(f"No images in {img_dir}. Capture them with calibration/capture.py")
 
-    # 1. Corner detection
+    # 1. corner detection
     size, ok_paths, corners, failed = None, [], [], []
     for f in paths:
         gray = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE)
@@ -297,13 +276,13 @@ def main() -> None:
     if len(ok_paths) < 6:
         raise SystemExit("At least 6 valid images are needed (20-30 recommended).")
 
-    # 2. Training / validation split
+    # 2. training / validation split
     tr, va = split_train_val(len(ok_paths), float(cal["val_fraction"]), int(cal["seed"]))
     obj_tr, img_tr = [obj] * len(tr), [corners[i] for i in tr]
     obj_va, img_va = [obj] * len(va), [corners[i] for i in va]
     print(f"Training: {len(tr)} images · Validation: {len(va)} images")
 
-    # 3. Calibration with each distortion model
+    # 3. calibration with each distortion model
     results = []
     print(f"\n{'Model':<26}{'Calib. RMS [px]':>17}{'Valid. RMS [px]':>17}")
     for name, flags in MODELS:
@@ -320,7 +299,6 @@ def main() -> None:
     K, dist = best["K"], best["dist"]
     print(f"Chosen model: {best['name']} (the complex one only if it improves validation by > {MIN_GAIN:.0%})")
 
-    # Summary
     std = best["std_intrinsics"]
     print("\nK =\n", np.array2string(K, precision=2, suppress_small=True))
     for i, n in enumerate(STD_NAMES[:4]):
@@ -332,7 +310,6 @@ def main() -> None:
     fov_v = 2 * np.degrees(np.arctan(size[1] / (2 * K[1, 1])))
     print(f"Approx. field of view {fov_h:.1f}° x {fov_v:.1f}°")
 
-    # Per-image error and possible bad images
     err_tr = best["per_view_rms"]
     err_va = np.array([rms_of([r]) for r in best["val_res"]])
     names_tr = [ok_paths[i].name for i in tr]
@@ -363,13 +340,12 @@ def main() -> None:
     if args.no_figures:
         return
 
-    # 4. Report figures
+    # 4. report figures
     fig_dir.mkdir(parents=True, exist_ok=True)
     res_tr = [reprojection_residuals(obj, img_tr[k], best["rvecs"][k], best["tvecs"][k], K, dist)
               for k in range(len(tr))]
     model = CameraModel(K, dist, size, float(cal.get("alpha", 0.0)))
     val_poses = [cv2.solvePnP(obj, c, K, dist)[1:] for c in img_va]
-    # Image for the comparison: the one with the board farthest from the centre (most distortion)
     far = int(np.argmax([np.linalg.norm(c.reshape(-1, 2).mean(0) - K[:2, 2]) for c in corners]))
 
     fig_corners(ok_paths, corners, pattern, fig_dir / "detected_corners.png")

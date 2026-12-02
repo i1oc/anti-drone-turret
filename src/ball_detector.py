@@ -1,44 +1,8 @@
-"""Ball detector (classical colour segmentation), one class per ball colour.
-
-Pipeline per frame:
-    BGR -> Gaussian blur -> HSV (hue separates the colour from the lighting)
-    -> for each colour: cv2.inRange with one or more [lower, upper] ranges
-    -> morphology: opening removes specks, closing fills the specular highlight
-       (and, with a larger kernel, the black seams of a basketball)
-    -> external contours -> filters: area >= min_area,
-       circularity 4*pi*A/P^2 >= min_circularity (circle = 1, square 0.79) and
-       fill = A / area of the enclosing circle >= min_fill (circle ~0.9, square 0.64,
-       a ball stretched by motion blur to an ellipse of axes ratio a gives ~a)
-    -> [optional, per colour] motion confirmation
-    -> minEnclosingCircle -> Detection(x, y, r, colour)
-
-The balls (fluorescent tennis ball, orange basketball) are separated by hue.
-Dark lines on a ball (the seams of a basketball) that reach its edge leave
-notches open to the outside that no closing fills. A ball is convex, so with
-`use_hull: true` the shape is measured on the convex hull of the blob: the
-notches vanish, while a rectangle stays a rectangle.
-When the ball is close to the camera a seam can be wide enough to split the
-ball into separate blobs (a basketball cut in two halves). With `group_px > 0`
-the fragments of the same colour closer than group_px are grouped (dilation +
-connected regions) and the shape is measured on the convex hull of the whole
-group, so the halves form one round ball again.
-
-Per-colour option `motion_confirm: true` keeps a blob only if enough of it is
-moving according to Zivkovic's MOG2 background subtractor (computed at half
-resolution). It is meant for colours that the background also has (e.g. a
-white ball against white walls); it was tested with a white/black football,
-which was finally dropped. MOG2 only runs if some colour asks for it.
-
-Each colour in config.yaml is either a list of ranges or a dict:
-    {ranges: [...], close_px: 7, use_hull: false, group_px: 0, motion_confirm: false,
-     min_circularity: .., min_fill: ..}
-Ranges can be tuned with tools/pick_colors.py (click on the ball), which writes
-config/colors.yaml; those ranges override the ones in config.yaml.
-"""
+"""Coloured ball detection: HSV mask, morphology and shape filters."""
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -50,13 +14,15 @@ from tracking import Detection
 
 @dataclass
 class ColorSpec:
-    ranges: list                 # [(lower hsv, upper hsv), ...] as uint8 arrays
-    close_px: int = 7            # closing kernel (px); larger fills bigger dark patches
+    ranges: list
+    close_px: int = 7
     motion_confirm: bool = False
     min_circularity: float | None = None   # None = detector default
     min_fill: float | None = None
-    use_hull: bool = False       # measure the shape on the convex hull (ball with dark patches)
-    group_px: int = 0            # group fragments closer than this before taking the hull (0 = off)
+    use_hull: bool = False
+    group_px: int = 0
+    grow_ranges: list = field(default_factory=list)
+    seed_frac: float = 0.25
 
 
 def parse_color(spec) -> ColorSpec:
@@ -64,10 +30,12 @@ def parse_color(spec) -> ColorSpec:
     if isinstance(spec, ColorSpec):
         return spec
     d = {"ranges": spec} if isinstance(spec, list) else dict(spec)
-    ranges = [(np.array(lo, np.uint8), np.array(hi, np.uint8)) for lo, hi in d["ranges"]]
-    return ColorSpec(ranges, int(d.get("close_px", 7)), bool(d.get("motion_confirm", False)),
+    def arrays(ranges):
+        return [(np.array(lo, np.uint8), np.array(hi, np.uint8)) for lo, hi in ranges]
+
+    return ColorSpec(arrays(d["ranges"]), int(d.get("close_px", 7)), bool(d.get("motion_confirm", False)),
                      d.get("min_circularity"), d.get("min_fill"), bool(d.get("use_hull", False)),
-                     int(d.get("group_px", 0)))
+                     int(d.get("group_px", 0)), arrays(d.get("grow_ranges", [])), float(d.get("seed_frac", 0.25)))
 
 
 class BallDetector:
@@ -85,6 +53,7 @@ class BallDetector:
         if any(s.motion_confirm for s in self.colors.values()):
             self.mog2 = cv2.createBackgroundSubtractorMOG2(history=300, varThreshold=16, detectShadows=False)
         self.timings: dict[str, float] = {}
+        self.disabled: set[str] = set()
 
     @classmethod
     def from_config(cls, cfg: dict, root: Path | None = None) -> "BallDetector":
@@ -94,11 +63,13 @@ class BallDetector:
         if colors_file and root is not None and (root / colors_file).exists():
             with open(root / colors_file, encoding="utf-8") as f:
                 tuned = yaml.safe_load(f) or {}
-            for name, ranges in tuned.items():   # tuned ranges override the defaults, options are kept
+            for name, ranges in tuned.items():
                 if name in colors:
                     colors[name].ranges = parse_color(ranges).ranges
-        return cls(colors, t.get("min_area", 80.0), t.get("min_circularity", 0.82), t.get("blur", 5),
-                   t.get("motion_min_frac", 0.15), t.get("min_fill", 0.65))
+        det = cls(colors, t.get("min_area", 80.0), t.get("min_circularity", 0.82), t.get("blur", 5),
+                  t.get("motion_min_frac", 0.15), t.get("min_fill", 0.65))
+        det.disabled = set(t.get("disabled_colors", []))
+        return det
 
     def set_ranges(self, name: str, ranges: list) -> None:
         self.colors[name].ranges = parse_color(ranges).ranges
@@ -108,12 +79,56 @@ class BallDetector:
             self._kernels[px] = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (px | 1, px | 1))
         return self._kernels[px]
 
-    def color_mask(self, hsv: np.ndarray, name: str) -> np.ndarray:
+    @staticmethod
+    def _in_ranges(hsv: np.ndarray, ranges: list) -> np.ndarray:
         mask = None
-        for lo, hi in self.colors[name].ranges:
+        for lo, hi in ranges:
             m = cv2.inRange(hsv, lo, hi)
             mask = m if mask is None else cv2.bitwise_or(mask, m)
         return mask
+
+    def color_mask(self, hsv: np.ndarray, name: str) -> np.ndarray:
+        return self._in_ranges(hsv, self.colors[name].ranges)
+
+    def _blobs(self, raw: np.ndarray, spec: ColorSpec) -> tuple[np.ndarray, list]:
+        """Raw colour mask -> (cleaned mask, candidate contours)."""
+        mask = np.zeros_like(raw)
+        x, y, w, h = cv2.boundingRect(raw)
+        if w == 0:
+            return mask, []
+        pad = spec.close_px + spec.group_px + 2
+        x0, y0 = max(x - pad, 0), max(y - pad, 0)
+        box = (slice(y0, y + h + pad), slice(x0, x + w + pad))
+        part = cv2.morphologyEx(raw[box], cv2.MORPH_OPEN, self.k_open)
+        part = cv2.morphologyEx(part, cv2.MORPH_CLOSE, self._close_kernel(spec.close_px))
+        mask[box] = part
+        if spec.group_px > 0:
+            contours = self._grouped_hulls(part, spec.group_px)
+        else:
+            contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if spec.use_hull:
+            contours = [cv2.convexHull(c) for c in contours]
+        offset = np.array([[[x0, y0]]], np.int32)
+        return mask, [c + offset for c in contours]
+
+    def _grown_raw(self, hsv: np.ndarray, core: np.ndarray, spec: ColorSpec) -> np.ndarray:
+        """Strict plus pale pixels, only around the strict ones: a ball with enough strict pixels"""
+        grown = np.zeros_like(core)
+        x, y, w, h = cv2.boundingRect(core)
+        if w:
+            m = max(w, h)
+            box = (slice(max(y - m, 0), y + h + m), slice(max(x - m, 0), x + w + m))
+            grown[box] = cv2.bitwise_or(core[box], self._in_ranges(hsv[box], spec.grow_ranges))
+        return grown
+
+    @staticmethod
+    def _fraction_inside(mask: np.ndarray, contour: np.ndarray) -> float:
+        """Fraction of the area enclosed by a contour that is set in the mask."""
+        x, y, w, h = cv2.boundingRect(contour)
+        region = np.zeros((h, w), np.uint8)
+        cv2.drawContours(region, [contour], -1, 255, -1, offset=(-x, -y))
+        inside = cv2.countNonZero(region)
+        return cv2.countNonZero(cv2.bitwise_and(mask[y:y + h, x:x + w], region)) / max(inside, 1)
 
     def _grouped_hulls(self, mask: np.ndarray, group_px: int) -> list[np.ndarray]:
         """Convex hull of each group of fragments closer than group_px (e.g. a ball split by a seam)."""
@@ -148,41 +163,51 @@ class BallDetector:
                 debug["1_motion_mog2"] = motion
             vis = frame.copy()
         for name, spec in self.colors.items():
+            if name in self.disabled:
+                continue
             min_circ = spec.min_circularity if spec.min_circularity is not None else self.min_circularity
             min_fill = spec.min_fill if spec.min_fill is not None else self.min_fill
-            raw = self.color_mask(hsv, name)
-            mask = cv2.morphologyEx(raw, cv2.MORPH_OPEN, self.k_open)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self._close_kernel(spec.close_px))
-            if spec.group_px > 0:
-                contours = self._grouped_hulls(mask, spec.group_px)
-            else:
-                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            for c in contours:
-                if spec.use_hull:
-                    c = cv2.convexHull(c)
+
+            def check(c) -> tuple[Detection | None, str]:
+                """Shape (and motion) tests of one contour; also returns the debug label."""
                 area = cv2.contourArea(c)
                 if area < self.min_area:
-                    continue
+                    return None, ""
                 peri = cv2.arcLength(c, True)
                 circ = 4 * np.pi * area / (peri * peri) if peri > 0 else 0.0
                 (x, y), r = cv2.minEnclosingCircle(c)
                 fill = area / (np.pi * r * r) if r > 0 else 0.0
                 ok = circ >= min_circ and fill >= min_fill
-                moving = None
+                label = f"{name} c={circ:.2f} f={fill:.2f}"
                 if ok and spec.motion_confirm and motion is not None:
-                    m = np.zeros(mask.shape, np.uint8)
-                    cv2.drawContours(m, [c], -1, 255, -1)
-                    inside = cv2.countNonZero(m)
-                    moving = cv2.countNonZero(cv2.bitwise_and(motion, m)) / max(inside, 1)
+                    moving = self._fraction_inside(motion, c)
+                    label += f" mov={moving:.2f}"
                     ok = moving >= self.motion_min_frac
-                if ok:
-                    out.append(Detection(float(x), float(y), float(r), name))
+                return (Detection(float(x), float(y), float(r), name) if ok else None), label
+
+            raw = self.color_mask(hsv, name)
+            mask, contours = self._blobs(raw, spec)
+            checked = [(c, *check(c)) for c in contours]          # (contour, detection or None, label)
+            if spec.grow_ranges:
+                grown_mask, grown = self._blobs(self._grown_raw(hsv, raw, spec), spec)
+                better = []
+                for c in grown:
+                    if cv2.contourArea(c) >= self.min_area and self._fraction_inside(mask, c) >= spec.seed_frac:
+                        d, label = check(c)
+                        if d is not None:
+                            better.append((c, d, label))
+                checked = [t for t in checked if t[1] is None or not any(
+                    np.hypot(t[1].x - g.x, t[1].y - g.y) <= g.r for _, g, _ in better)] + better
                 if debug is not None:
-                    cv2.drawContours(vis, [c], -1, (0, 255, 0) if ok else (0, 0, 255), 2)
-                    txt = f"{name} c={circ:.2f} f={fill:.2f}" + (f" mov={moving:.2f}" if moving is not None else "")
-                    cv2.putText(vis, txt, (int(x - r), int(y - r) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
-                                (255, 255, 255), 1, cv2.LINE_AA)
+                    debug[f"3_mask_grown_{name}"] = grown_mask
+            out.extend(d for _, d, _ in checked if d is not None)
             if debug is not None:
+                for c, d, label in checked:
+                    if label:
+                        (x, y), r = cv2.minEnclosingCircle(c)
+                        cv2.drawContours(vis, [c], -1, (0, 255, 0) if d is not None else (0, 0, 255), 2)
+                        cv2.putText(vis, label, (int(x - r), int(y - r) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                                    (255, 255, 255), 1, cv2.LINE_AA)
                 debug[f"2_mask_{name}"] = raw
                 debug[f"3_mask_clean_{name}"] = mask
         if debug is not None:
@@ -192,15 +217,7 @@ class BallDetector:
 
 
 def hsv_ranges_from_samples(hsv_pixels: np.ndarray, min_half_width: int = 6, max_half_width: int = 22) -> list:
-    """HSV ranges that cover a set of sampled pixels (N, 3) of one colour.
-
-    Chromatic colour: the hue is circular (0..180 in OpenCV), so its centre is a
-    circular mean and a range crossing 0/180 is split in two. S and V only get a
-    lower bound: brighter/more saturated is always fine.
-    Achromatic colour (median saturation < 35, e.g. a white ball): any hue,
-    saturation below a bound and value above a bound. The bound is low on
-    purpose: an overexposed, pale part of a coloured ball still has S ~50.
-    """
+    """HSV ranges that cover a set of sampled pixels (N, 3) of one colour."""
     px = np.asarray(hsv_pixels, float).reshape(-1, 3)
     if np.median(px[:, 1]) < 35:
         s_hi = int(np.clip(np.percentile(px[:, 1], 95) + 25, 30, 90))
